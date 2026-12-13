@@ -1,0 +1,393 @@
+#!/bin/bash
+# share_dir - Version 1.0.0-rc.1
+# Created: 2026-12-12
+# Share existing local directories with one account through POSIX ACLs.
+#
+# Usage:
+#   ./bin/share_dir grant [--rw] [--dry-run] [--] USER DIR...
+#   ./bin/share_dir revoke [--dry-run] [--] USER DIR...
+#   ./bin/share_dir show [--] DIR...
+#
+# Features:
+#   - Check all selected trees before changing access or inheritance.
+#   - Preserve ownership and unrelated effective permissions.
+#
+# Author: Carlos HRG
+# Role: Software Developer
+# Organization: SYSETUP.COM
+# License: MIT
+
+set -euo pipefail
+umask 077
+shopt -u nocasematch
+export LC_ALL='C' PATH='/usr/bin:/bin'
+unset POSIXLY_CORRECT
+
+# No input or state. Print the common synopsis to stdout, returning printf status.
+_share_dir_usage() {
+  printf '%s\n' \
+    'share_dir 1.0.0-rc.1 - Share existing directories with a local user.' \
+    'Usage: ./bin/share_dir grant [--rw] [--dry-run] [--] USER DIR...' \
+    '       ./bin/share_dir revoke [--dry-run] [--] USER DIR...' \
+    '       ./bin/share_dir show [--] DIR...' \
+    '       ./bin/share_dir -h | --help'
+}
+
+# Report a fixed message and optional path on stderr, then exit 1. No state.
+_share_dir_fail() {
+  printf 'share_dir: %s' "$1" >&2
+  if (( $# > 1 )); then
+    printf ' %q' "$2" >&2
+  fi
+  printf '\n' >&2
+  exit 1
+}
+
+# No input or state. Print argument guidance to stderr and exit 2.
+_share_dir_invalid() {
+  printf '%s\n' 'share_dir: invalid arguments or unsafe path' >&2
+  _share_dir_usage >&2
+  exit 2
+}
+
+# Validate roots for the given action. No state or writes. Exit 2 for
+# unsafe, duplicate or nested roots, or 1 for an incompatible mount.
+_share_dir_paths() {
+  local action="$1" dir other resolved mount options
+  local -a seen=()
+  shift
+  for dir in "$@"; do
+    case "${dir}" in
+      /home/?*/?* | /srv/?* | /mnt/?* | /media/?*) ;;
+      *) _share_dir_invalid ;;
+    esac
+    [[ -d "${dir}" && ! "${dir}" =~ [[:cntrl:]] ]] || _share_dir_invalid
+    resolved="$(realpath -e -- "${dir}")" || _share_dir_invalid
+    [[ "${resolved}" == "${dir}" ]] || _share_dir_invalid
+    mount="$(findmnt -nr -o 'FSTYPE,OPTIONS' --target "${dir}")" || _share_dir_fail 'Cannot identify mount:' "${dir}"
+    case "${mount%% *}" in
+      ext[234] | xfs | btrfs | tmpfs | f2fs) ;;
+      *) _share_dir_fail 'Expected a local POSIX ACL filesystem:' "${dir}" ;;
+    esac
+    options=",${mount#* },"
+    [[ "${options}" != *,noacl,* ]] || _share_dir_fail 'ACLs disabled:' "${dir}"
+    if [[ "${action}" != 'show' && ("${options}" != *,rw,* || "${options}" == *,ro,*) ]]; then
+      _share_dir_fail 'Expected a writable mount:' "${dir}"
+    fi
+    for other in "${seen[@]}"; do
+      if [[ "${dir}/" == "${other}/"* || "${other}/" == "${dir}/"* ]]; then
+        _share_dir_invalid
+      fi
+    done
+    seen+=("${dir}")
+  done
+}
+
+# Test path access with the recipient's login groups. No global state or writes.
+# Given UID, GID and test operands, print yes/no or abort on probe failure.
+_share_dir_access() {
+  local uid="$1" gid="$2" rc=0
+  shift 2
+  setpriv --reuid="${uid}" --regid="${gid}" --init-groups --inh-caps=-all \
+    --no-new-privs --reset-env /usr/bin/test "$@" \
+    || rc="$?"
+  case "${rc}" in
+    0) printf 'yes' ;;
+    1) printf 'no' ;;
+    *) _share_dir_fail 'Cannot check recipient permissions.' ;;
+  esac
+}
+
+# Check the immediate parent first. On denial, locate the first inaccessible
+# ancestor for this UID and GID. Never modify parents. Return 0 or exit 1.
+_share_dir_parents() {
+  local uid="$1" gid="$2" parent="${3%/*}" blocked='' access
+  while [[ -n "${parent}" ]]; do
+    access="$(_share_dir_access "${uid}" "${gid}" -x "${parent}")"
+    if [[ "${access}" == 'yes' ]]; then
+      break
+    fi
+    blocked="${parent}"
+    parent="${parent%/*}"
+  done
+  [[ -z "${blocked}" ]] || _share_dir_fail 'Recipient cannot traverse:' "${blocked}"
+}
+
+# Given numeric ACLs, prefix, UID, requested rights and path, print a safe
+# ACL edit. No state or writes. Exit 1 if the mask would unlock another entry.
+_share_dir_grant() {
+  local acl="$1" prefix="$2" uid="$3" wanted="$4" path="$5"
+  local line rights effective bit mask='' blocked='' extra='' combined=''
+  while IFS= read -r line; do
+    if [[ "${prefix}" == 'default:' ]]; then
+      [[ "${line}" == default:* ]] || continue
+      line="${line#default:}"
+    fi
+    case "${line}" in
+      user::*) continue ;;
+      user:"${uid}":*) continue ;;
+      user:* | group:* | mask:*) ;;
+      *) continue ;;
+    esac
+    rights="${line%%[[:space:]]*}"
+    rights="${rights##*:}"
+    if [[ "${line}" == group::* || "${line}" == mask::* ]]; then
+      mask="${rights}"
+    fi
+    if [[ "${line}" == *'#effective:'* ]]; then
+      effective="${line##*:}"
+      for bit in 'r' 'w' 'x'; do
+        if [[ "${rights}" == *"${bit}"* && "${effective}" != *"${bit}"* ]]; then
+          blocked+="${bit}"
+        fi
+      done
+    fi
+  done <<<"${acl}"
+  if [[ -z "${mask}" && -n "${prefix}" ]]; then
+    extra=',d:u::rwx,d:g::---,d:o::---'
+  fi
+  for bit in 'r' 'w' 'x'; do
+    if [[ "${wanted}" == *"${bit}"* && "${blocked}" == *"${bit}"* ]]; then
+      _share_dir_fail 'ACL mask would grant extra rights to another principal:' "${path}"
+    fi
+    if [[ "${wanted}${mask}" == *"${bit}"* ]]; then
+      combined+="${bit}"
+    else
+      combined+='-'
+    fi
+  done
+  printf '%su:%s:%s,%sm::%s%s' "${prefix}" "${uid}" "${wanted}" "${prefix}" "${combined}" "${extra}"
+}
+
+# Read or change one pinned object. Inputs are action, UID, mode, phase and
+# path. No globals. Print previews/ACLs on stdout, abort on any unsafe result.
+_share_dir_entry() {
+  local action="$1" uid="$2" mode="$3" phase="$4" path="$5"
+  local ref='/proc/self/fd/8' acl edit wanted inherited flag=-m after pinned
+  pinned="$(readlink -n -- "${ref}" && printf '/')" || _share_dir_fail 'Cannot verify path:' "${path}"
+  [[ "${pinned}" == "${path}/" && "${ref}" -ef "${path}" ]] || _share_dir_fail 'Path changed:' "${path}"
+  acl="$(getfacl -pn -- "${ref}")" || _share_dir_fail 'Cannot read ACL:' "${path}"
+  if [[ "${action}" == 'show' ]]; then
+    printf '%q\n%s\n\n' "${path}" "${acl#*$'\n'}"
+    return 0
+  fi
+  if [[ "${action}" == 'revoke' ]]; then
+    [[ "${acl}" == *"user:${uid}:"* ]] || return 0
+    flag=-x
+    edit="u:${uid}"
+    if [[ -d "${ref}" ]]; then
+      edit+=",d:u:${uid}"
+    fi
+  else
+    wanted="${mode}-"
+    if [[ -d "${ref}" ]]; then
+      wanted="${mode}x"
+    fi
+    if [[ $'\n'"${acl}"$'\n' == *$'\n'"user:${uid}:${wanted}"$'\n'* ]]; then
+      if [[ ! -d "${ref}" || $'\n'"${acl}"$'\n' == *$'\n'"default:user:${uid}:${wanted}"$'\n'* ]]; then
+        return 0
+      fi
+    fi
+    edit="$(_share_dir_grant "${acl}" '' "${uid}" "${wanted}" "${path}")"
+    if [[ -d "${ref}" ]]; then
+      inherited="$(_share_dir_grant "${acl}" 'default:' "${uid}" "${wanted}" "${path}")"
+      edit+=",${inherited}"
+    fi
+  fi
+  if [[ "${phase}" != 'apply' ]]; then
+    setfacl --test -n "${flag}" "${edit}" -- "${ref}" >/dev/null || _share_dir_fail 'Invalid ACL:' "${path}"
+    if [[ "${phase}" == 'preview' ]]; then
+      printf '%s %s %q\n' "${flag}" "${edit}" "${path}"
+    fi
+    return 0
+  fi
+  setfacl -n "${flag}" "${edit}" -- "${ref}" || _share_dir_fail 'ACL update failed:' "${path}"
+  after="$(getfacl -cpn -- "${ref}")" || _share_dir_fail 'Cannot verify ACL:' "${path}"
+  if [[ "${action}" == 'revoke' ]]; then
+    [[ "${after}" != *"user:${uid}:"* ]] || _share_dir_fail 'ACL remains:' "${path}"
+  else
+    grep -Fxq -- "user:${uid}:${wanted}" <<<"${after}" || _share_dir_fail 'Ineffective ACL:' "${path}"
+    if [[ -d "${ref}" ]]; then
+      grep -Fxq -- "default:user:${uid}:${wanted}" <<<"${after}" || _share_dir_fail 'Ineffective default ACL:' "${path}"
+    fi
+  fi
+}
+
+# Print the mount ID for an open Linux descriptor. No writes or global state.
+_share_dir_mount() {
+  local key value
+  while read -r key value; do
+    if [[ "${key}" == 'mnt_id:' ]]; then
+      printf '%s' "${value}"
+      return 0
+    fi
+  done <"/proc/self/fdinfo/$1"
+  _share_dir_fail 'Cannot verify the mount boundary.'
+}
+
+# Walk one locked root physically. Inputs are action, UID, mode, phase, root.
+# Reject unsafe entries before edits. No globals. Propagate walk and ACL failures.
+_share_dir_walk() {
+  local action="$1" uid="$2" mode="$3" phase="$4" dir="$5"
+  local path mount current owner links permissions meta
+  local -a order=()
+  if [[ "${action}" == 'grant' && "${phase}" != 'check' ]]; then
+    order=(-depth)
+  fi
+  exec 9<"${dir}"
+  mount="$(_share_dir_mount 9)"
+  find -P "${dir}" -xdev "${order[@]}" -print0 \
+    | while IFS= read -r -d '' path; do
+      if [[ -L "${path}" && "${path}" != "${dir}" ]]; then
+        continue
+      fi
+      if [[ -L "${path}" || (! -d "${path}" && ! -f "${path}") ]]; then
+        _share_dir_fail 'Unsupported entry:' "${path}"
+      fi
+      exec 8<"${path}"
+      current="$(_share_dir_mount 8)"
+      if [[ "${current}" != "${mount}" ]]; then
+        _share_dir_fail 'Nested mount:' "${path}"
+      fi
+      meta="$(stat -Lc '%u %h %A' /proc/self/fd/8)"
+      read -r owner links permissions <<<"${meta}"
+      if [[ -f /proc/self/fd/8 ]]; then
+        if [[ "${links}" != 1 || -u /proc/self/fd/8 || -g /proc/self/fd/8 ]]; then
+          _share_dir_fail 'Hard link or privileged file:' "${path}"
+        fi
+      fi
+      if [[ "${action}" == 'grant' && "${owner}" == "${uid}" ]]; then
+        if [[ "${mode}" == 'r-' || "${path}" == "${dir}" || "${permissions}" != ?rw* ]]; then
+          _share_dir_fail 'Ownership overrides the requested restriction:' "${path}"
+        fi
+        if [[ -d /proc/self/fd/8 && "${permissions}" != drwx* ]]; then
+          _share_dir_fail 'Owner cannot traverse:' "${path}"
+        fi
+      fi
+      _share_dir_entry "${action}" "${uid}" "${mode}" "${phase}" "${path}"
+      exec 8<&-
+    done
+  exec 9<&-
+}
+
+# Given action, UID, GID, mode, preview and roots, validate the entire batch
+# before applying. No globals. Report access left after revocation with status 1.
+_share_dir_run() {
+  local action="$1" uid="$2" gid="$3" mode="$4" phase="$5"
+  local dir access result=0
+  local -a write_test=()
+  shift 5
+  _share_dir_paths "${action}" "$@"
+  for dir in "$@"; do
+    if [[ "${action}" == 'grant' ]]; then
+      _share_dir_parents "${uid}" "${gid}" "${dir}"
+    fi
+    _share_dir_walk "${action}" "${uid}" "${mode}" "${phase}" "${dir}"
+  done
+  if [[ "${phase}" == 'preview' || "${action}" == 'show' ]]; then
+    return 0
+  fi
+  for dir in "$@"; do
+    _share_dir_walk "${action}" "${uid}" "${mode}" 'apply' "${dir}"
+    if [[ "${action}" == 'grant' ]]; then
+      if [[ "${mode}" == 'r-' ]]; then
+        write_test=('!')
+      fi
+      access="$(_share_dir_access "${uid}" "${gid}" -r "${dir}" -a -x "${dir}" -a "${write_test[@]}" -w "${dir}")"
+      [[ "${access}" == 'yes' ]] || _share_dir_fail 'Recipient access check failed:' "${dir}"
+    else
+      access="$(_share_dir_access "${uid}" "${gid}" '!' '(' -r "${dir}" -o -w "${dir}" -o -x "${dir}" ')')"
+      if [[ "${access}" != 'yes' ]]; then
+        printf 'share_dir: ACL removed but access remains: %q\n' "${dir}" >&2
+        result=1
+        continue
+      fi
+    fi
+    printf '%s %s %q\n' "${action}" "${uid}" "${dir}"
+  done
+  return "${result}"
+}
+
+# Parse CLI arguments and lock this executable for the operation. No globals.
+# Return 0 on success, 1 for operational errors or 2 for invalid arguments.
+main() {
+  local action="${1:-}" phase='check' mode='r-' uid='' gid='' user record reverse tool dir
+  local -a fields
+  if (( $# == 0 )); then
+    _share_dir_usage
+    return 0
+  fi
+  shift
+  case "${action}" in
+    -h | --help)
+      (( $# == 0 )) || _share_dir_invalid
+      _share_dir_usage
+      printf '%s\n' \
+        'Run as administrator on idle local trees with POSIX ACLs.' \
+        'USER is a local login with UID 1000 through 65533.' \
+        'DIR is a canonical directory below /home/USER, /srv, /mnt or /media.' \
+        'Parents must allow traversal. Their permissions never change.' \
+        'grant   Read-only by default. New entries inherit access within mode limits.' \
+        '        Read-only fails if the recipient owns any entry.' \
+        '  --rw  Also write, create, rename and delete entries.' \
+        'revoke  Remove the named access and default ACLs, preserving owners.' \
+        'show    Print numeric ACLs recursively, including effective limits.' \
+        '--dry-run  Preview edits without changing permissions.' \
+        '--         End options. Each option may occur once before operands.' \
+        'Example: ./bin/share_dir grant --dry-run bob /srv/photos /srv/music' \
+        'Exit: 0 success, 1 operational failure or residual access, 2 invalid input.'
+      return 0
+      ;;
+    grant | revoke | show) ;;
+    *) _share_dir_invalid ;;
+  esac
+  while (( $# )); do
+    case "$1" in
+      --rw)
+        [[ "${action}" == 'grant' && "${mode}" == 'r-' ]] || _share_dir_invalid
+        mode='rw'
+        ;;
+      --dry-run)
+        [[ "${action}" != 'show' && "${phase}" == 'check' ]] || _share_dir_invalid
+        phase='preview'
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -*) _share_dir_invalid ;;
+      *) break ;;
+    esac
+    shift
+  done
+  if [[ "${action}" != 'show' ]]; then
+    (( $# >= 2 )) || _share_dir_invalid
+    [[ "$1" =~ ^[a-z_][a-z0-9_-]*$ ]] || _share_dir_invalid
+    user="$1"
+    shift
+  fi
+  (( $# )) || _share_dir_invalid
+  for dir in "$@"; do
+    [[ "${dir}" == /* ]] || _share_dir_invalid
+  done
+  (( EUID == 0 )) || _share_dir_fail 'Administrator privileges required.'
+  for tool in 'getent' 'getfacl' 'setfacl' 'setpriv' 'stat' 'find' 'findmnt' 'realpath' 'readlink' 'grep' 'flock'; do
+    command -v -- "${tool}" >/dev/null || _share_dir_fail 'Missing tool:' "${tool}"
+  done
+  if [[ "${action}" != 'show' ]]; then
+    record="$(getent -s 'files' 'passwd' "${user}")" || _share_dir_fail 'Unknown local user.'
+    IFS=':' read -r -a fields <<<"${record}"
+    [[ "${fields[0]}" == "${user}" ]] || _share_dir_invalid
+    uid="${fields[2]}"
+    gid="${fields[3]}"
+    [[ "${uid}" =~ ^[1-9][0-9]{3,4}$ && "${gid}" =~ ^[0-9]+$ ]] || _share_dir_invalid
+    (( uid >= 1000 && uid < 65534 )) || _share_dir_invalid
+    reverse="$(getent -s 'files' 'passwd' "${uid}")" || _share_dir_fail 'Unknown local UID.'
+    [[ "${reverse}" == "${record}" ]] || _share_dir_fail 'Ambiguous local user.'
+  fi
+  exec 7<"$0"
+  flock -n 7 || _share_dir_fail 'Another operation is running.'
+  _share_dir_run "${action}" "${uid}" "${gid}" "${mode}" "${phase}" "$@"
+}
+
+main "$@"

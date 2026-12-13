@@ -1,0 +1,13 @@
+# Ephemeral test directories
+.tmp/
+
+# Local environment files
+.env
+.env.*
+
+# Editor and OS noise
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

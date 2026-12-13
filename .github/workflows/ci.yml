@@ -1,0 +1,39 @@
+---
+"jobs":
+  "verify":
+    "runs-on": "ubuntu-latest"
+    "steps":
+      -
+        "uses": "actions/checkout@v4"
+      -
+        "name": "Install verification tools"
+        "run": |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends acl groff shellcheck
+      -
+        "name": "Check Bash sources and manual"
+        "run": |
+          files=(bin/share_dir tests/test_share_dir.sh)
+          for file in "${files[@]}"; do bash --noprofile --norc -n "$file"; done
+          if [[ ! -f bin/share_dir || -L bin/share_dir || ! -x bin/share_dir ]]; then exit 1; fi
+          if grep -nE '(^|[[:space:];])#[[:space:]]*(shellcheck|shfmt)' "${files[@]}"; then exit 1; fi
+          shellcheck --enable=avoid-nullary-conditions,check-extra-masked-returns,check-set-e-suppressed,check-unassigned-uppercase,deprecate-which,quote-safe-variables,require-double-brackets,require-variable-braces "${files[@]}"
+          warnings="$(groff -ww -T utf8 -man man/share_dir.1 2>&1 >/dev/null)"
+          if [[ -n "$warnings" ]]; then printf '%s\n' "$warnings" >&2; exit 1; fi
+      -
+        "name": "Test user ACLs without privileges"
+        "run": "bash tests/test_share_dir.sh"
+    "timeout-minutes": 15
+"name": "CI"
+"on":
+  "pull_request":
+    "branches":
+      - "main"
+      - "master"
+  "push":
+    "branches":
+      - "main"
+      - "master"
+  "workflow_dispatch": {}
+"permissions":
+  "contents": "read"

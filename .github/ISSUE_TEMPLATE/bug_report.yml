@@ -1,0 +1,36 @@
+---
+"body":
+  -
+    "attributes":
+      "value": "Report vulnerabilities privately as described in SECURITY.md."
+    "type": "markdown"
+  -
+    "attributes":
+      "description": "Include the Git revision, OS and acl package version."
+      "label": "Environment"
+    "id": "environment"
+    "type": "input"
+    "validations":
+      "required": true
+  -
+    "attributes":
+      "description": "Use placeholder paths and account names. Include the command, exit status and expected result."
+      "label": "How to reproduce"
+    "id": "steps"
+    "type": "textarea"
+    "validations":
+      "required": true
+  -
+    "attributes":
+      "label": "Privacy"
+      "options":
+        -
+          "label": "I removed sensitive data and am reporting a public, non-security issue."
+          "required": true
+    "id": "redaction"
+    "type": "checkboxes"
+"description": "Report unexpected share-dir behavior"
+"labels":
+  - "bug"
+"name": "Bug report"
+"title": "[Bug] "

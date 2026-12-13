@@ -1,0 +1,114 @@
+.TH SHARE_DIR 1 "2026-12-12" "1.0.0-rc.1" "User Commands"
+.SH NAME
+share_dir \- share existing local directories with a user through POSIX ACLs
+.SH SYNOPSIS
+.B \&./bin/share_dir grant
+.RB [ \-\-rw ]
+.RB [ \-\-dry\-run ]
+.RB [ \-\- ]
+.I USER DIR...
+.br
+.B \&./bin/share_dir revoke
+.RB [ \-\-dry\-run ]
+.RB [ \-\- ]
+.I USER DIR...
+.br
+.B \&./bin/share_dir show
+.RB [ \-\- ]
+.I DIR...
+.br
+.B \&./bin/share_dir
+.RB [ \-h " | " \-\-help ]
+.SH DESCRIPTION
+Without arguments, print usage.
+Run actions as an administrator on idle local trees.
+Requires Linux procfs, Bash 5, acl, coreutils, findutils, grep, getent and util-linux.
+.PP
+.I USER
+is a local login with UID 1000 through 65533.
+Use lowercase letters, digits, underscores and hyphens.
+Start the name with a letter or underscore.
+The name and UID must resolve to the same local account.
+.I DIR
+is a canonical absolute path below a home under /home, or below /srv,
+/mnt or /media. Supply distinct, non-overlapping directories on ext2,
+ext3, ext4, XFS, Btrfs, tmpfs or F2FS with POSIX ACLs enabled.
+Grant and revoke require writable mounts, including during preview.
+Root operands cannot contain symbolic links or control characters.
+The walk skips symbolic links and rejects nested mounts, special files,
+multiply linked regular files and set-ID regular files.
+.TP
+.B grant
+Set the selected user's access ACL on existing directories and files,
+and default ACLs on directories.
+The default is read access with directory traversal.
+Named entries on existing regular files omit execute permission.
+The recipient must already be able to traverse all parents.
+The command identifies the first blocked ancestor and leaves it unchanged.
+A read-only grant fails if the recipient owns any entry.
+The recipient cannot own a selected root.
+For a writable grant, the recipient must already have owner read and write
+permissions on any entries they own and search permission on their directories.
+The command refuses to unmask rights for unrelated users or groups.
+.TP
+.B revoke
+Remove the named user's access and default entries throughout each tree,
+including entries created manually. Keep owners, groups, other entries,
+masks and base defaults. Report any remaining access to the selected
+directory under the recipient's current login groups.
+This cannot invalidate open handles or copies.
+.TP
+.B show
+Print each path and its numeric ACLs, including effective restrictions.
+.PP
+New default ACLs start with full owner rights and no group or other rights.
+The creating application can request a stricter mode.
+Files moved into the tree may retain their original ACLs.
+Sharing is directional. A writer owns new files and can change their ACLs.
+.PP
+Inspect existing ACLs and keep a private backup before changing permissions.
+Each invocation checks all trees before applying changes.
+Updates are per object. On failure, inspect with
+.BR show ,
+correct the cause and repeat the command.
+Restore any earlier custom permissions from the backup if needed.
+.SH OPTIONS
+Options precede operands and may appear once.
+.TP
+.B \-\-rw
+Allow reading and writing, including creating, renaming and deleting entries
+subject to filesystem restrictions.
+.TP
+.B \-\-dry\-run
+Validate and print proposed edits without changing ACLs.
+An empty preview means that no ACL edits are needed.
+Only an actual operation checks the resulting access.
+.TP
+.B \-\-
+End option processing.
+.TP
+.BR \-h ", " \-\-help
+Print help and exit.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+Operational failure or residual access after revocation.
+.TP
+.B 2
+Invalid arguments or unsafe path.
+.SH EXAMPLES
+Preview sharing two folders with a local user.
+.PP
+.nf
+\&./bin/share_dir grant \-\-dry\-run bob /srv/photos /srv/music
+\&./bin/share_dir show /srv/photos
+\&./bin/share_dir revoke \-\-dry\-run bob /srv/photos
+.fi
+.SH SEE ALSO
+.BR getfacl (1),
+.BR setfacl (1),
+.BR setpriv (1),
+.BR acl (5)

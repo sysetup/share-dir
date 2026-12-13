@@ -1,0 +1,23 @@
+---
+"body":
+  -
+    "attributes":
+      "description": "Describe a local sharing task using placeholder paths and accounts."
+      "label": "Problem"
+    "id": "problem"
+    "type": "textarea"
+    "validations":
+      "required": true
+  -
+    "attributes":
+      "description": "Explain the desired behavior, permission changes and security implications."
+      "label": "Proposal"
+    "id": "proposal"
+    "type": "textarea"
+    "validations":
+      "required": true
+"description": "Propose a change to share-dir"
+"labels":
+  - "enhancement"
+"name": "Feature request"
+"title": "[Feature] "
